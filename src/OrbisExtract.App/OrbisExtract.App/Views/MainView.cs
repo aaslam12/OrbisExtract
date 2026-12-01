@@ -23,6 +23,9 @@ using System.Diagnostics;
 using System.Linq;
 using Button = Avalonia.Controls.Button;
 using ProgressBar = Avalonia.Controls.ProgressBar;
+#if ANDROID
+using SupportState = OrbisExtract.App.Android.PlaySupportBilling.SupportState;
+#endif
 
 namespace OrbisExtract.App.Views;
 
@@ -49,6 +52,7 @@ public sealed class MainView : UserControl
     private readonly TextBlock _destinationName;
     private readonly Button _chooseDestination;
     private readonly Button _extract;
+    private readonly CheckBox _resumeExisting;
 
     // Monitor
     private readonly TextBlock _stateTitle, _counter, _percent, _elapsed, _status;
@@ -69,6 +73,10 @@ public sealed class MainView : UserControl
     private readonly StackPanel _historyList = new() { Spacing = 10 };
     private readonly Border _languageOverlay;
     private readonly Border _updateOverlay;
+    private readonly Border _standaloneUpdateOverlay;
+    private readonly ScrollViewer _mainPage;
+    private readonly Button _standaloneUpdateCancel;
+    private TaskCompletionSource<bool>? _standaloneUpdateDecision;
     private readonly TextBlock _updateMessage;
     private readonly Button _updateOpen;
     private Button _updateDismiss = null!;
@@ -169,10 +177,11 @@ public sealed class MainView : UserControl
         _extract.Margin = new Thickness(0, 6, 0, 0);
         _extract.Click += async (_, _) => await ExtractAsync();
 
+        _resumeExisting = new CheckBox { IsVisible = false };
         _settingsCard = Section("Configuração",
             "Defina onde salvar os arquivos extraídos.",
             Field("Pasta de destino", _destinationName), _chooseDestination,
-            _extract);
+            _resumeExisting, _extract);
 
         // ---------- Monitor de extração ----------
         _stateTitle = UiTheme.Text("Pronto para extrair", 18, UiTheme.TextPrimary, FontWeight.SemiBold);
@@ -313,7 +322,7 @@ public sealed class MainView : UserControl
             }
         };
         var centered = new Border { MaxWidth = isAndroid ? 820 : 1240, HorizontalAlignment = HorizontalAlignment.Stretch, Child = page };
-        var scroll = new ScrollViewer
+        var scroll = _mainPage = new ScrollViewer
         {
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
@@ -342,6 +351,8 @@ public sealed class MainView : UserControl
         _languageOverlay = CreateLanguageOverlay();
         mainGrid.Children.Add(_languageOverlay);
         mainGrid.Children.Add(_updateOverlay);
+        _standaloneUpdateOverlay = CreateStandaloneUpdateOverlay(out _standaloneUpdateCancel);
+        mainGrid.Children.Add(_standaloneUpdateOverlay);
         wrapper.Children.Add(mainGrid);
         Content = wrapper;
 
@@ -355,6 +366,7 @@ public sealed class MainView : UserControl
         DetachedFromVisualTree += (_, _) =>
         {
             AppLanguage.Changed -= ApplyLanguage;
+            _standaloneUpdateDecision?.TrySetResult(false);
             if (OperatingSystem.IsAndroid())
             {
                 OrbisExtract.App.Shared.AppNotificationHelper.CancellationRequested -= CancelFromNotification;
@@ -608,6 +620,7 @@ public sealed class MainView : UserControl
     {
         foreach (var (label, original) in _localizedLabels) label.Text = AppLanguage.Message(original);
         foreach (var (button, original) in _localizedButtons) button.Content = AppLanguage.Text(original);
+        _resumeExisting.Content = AppLanguage.Text("Retomar e verificar arquivos existentes");
         if (_pauseGate is not null) _pause.Content = AppLanguage.Text(_extractionPaused ? "Retomar" : "Pausar");
         foreach (var (button, (mode, label, name, check)) in _languageChoices)
         {
@@ -701,6 +714,9 @@ public sealed class MainView : UserControl
                     }
                 },
                 AboutSection("Repositório", repository, _repositoryError),
+#if ANDROID
+                CreateProjectSupportSection(),
+#endif
                 AboutSection("Changelog", _aboutChangelog, CreateUpdateButton()),
                 AboutSection("Licença GPL-3.0", licenseBox)
             }
@@ -750,6 +766,70 @@ public sealed class MainView : UserControl
             Child = overlayGrid
         };
     }
+
+#if ANDROID
+    private Control CreateProjectSupportSection()
+    {
+        var activity = OrbisExtract.App.Android.MainActivity.Current;
+        var billing = activity?.SupportBilling;
+        var description = UiTheme.Text("O OrbisExtract é gratuito, de código aberto e sem anúncios. Compartilhar o projeto já ajuda. Se quiser, apoie com uma compra única pelo Google Play e receba um selo de Apoiador. Nenhuma função de extração depende da compra.", 14, UiTheme.TextSecondary);
+        description.TextWrapping = TextWrapping.Wrap;
+        var share = UiTheme.OutlinedButton("Compartilhar projeto");
+        var buy = UiTheme.ActionButton("Apoiar pelo Google Play", primary: true);
+        var retry = UiTheme.OutlinedButton("Consultar compra no Google Play");
+        var mention = UiTheme.OutlinedButton("Solicitar menção no GitHub");
+        var notice = UiTheme.Text("", 13, UiTheme.TextSecondary);
+        notice.TextWrapping = TextWrapping.Wrap;
+        var message = UiTheme.Text("", 13, UiTheme.TextSecondary);
+        message.TextWrapping = TextWrapping.Wrap;
+        void Render()
+        {
+            var state = billing?.Status;
+            buy.IsVisible = state?.State == SupportState.Available;
+            if (buy.IsVisible)
+                buy.Content = $"{AppLanguage.Text("Apoiar com")} {state!.Price}";
+            retry.IsVisible = state?.State is SupportState.Unavailable
+                or SupportState.Error or SupportState.Pending;
+            mention.IsVisible = state?.State == SupportState.Supporter;
+            var text = state?.State switch
+            {
+                SupportState.Supporter => "Apoiador · Obrigado por apoiar o OrbisExtract!",
+                SupportState.Loading => "Consultando o Google Play…",
+                SupportState.Checkout => "Aguardando o Google Play…",
+                SupportState.Pending => "Pagamento pendente. O selo aparece depois da confirmação do Google Play.",
+                SupportState.Error => "Não foi possível confirmar a compra. Consulte o Google Play novamente antes de tentar pagar.",
+                SupportState.Available => "",
+                _ => "A compra de apoio não está disponível nesta instalação."
+            };
+            SetLocalized(notice, () => AppLanguage.Text(text));
+            notice.IsVisible = text.Length > 0;
+        }
+        share.Click += (_, _) =>
+        {
+            bool opened = activity?.ShareProject(AppLanguage.Text("Compartilhar projeto"), RepositoryUrl) == true;
+            SetLocalized(message, () => opened ? "" : AppLanguage.Text("Não foi possível compartilhar o link."));
+        };
+        buy.Click += async (_, _) => { if (billing is not null) await billing.BuyAsync(); };
+        retry.Click += async (_, _) => { if (billing is not null) await billing.RefreshAsync(); };
+        mention.Click += (_, _) =>
+        {
+            bool opened = activity?.RequestSupporterMention(AppLanguage.Text("Menção de apoiador do OrbisExtract"),
+                AppLanguage.Text("Autorizo a publicação do apelido abaixo na lista pública de apoiadores do OrbisExtract no GitHub. Posso pedir a remoção por e-mail.\n\nApelido: \n\nNão inclua recibos, tokens de compra ou dados de pagamento.")) == true;
+            SetLocalized(message, () => opened ? "" : AppLanguage.Text("Envie o pedido por e-mail para fluugell@gmail.com, sem dados da compra."));
+        };
+        if (billing is not null)
+        {
+            AttachedToVisualTree += (_, _) => { billing.Changed += Render; Render(); };
+            DetachedFromVisualTree += (_, _) => billing.Changed -= Render;
+        }
+        AppLanguage.Changed += RefreshSupportPrice;
+        DetachedFromVisualTree += (_, _) => AppLanguage.Changed -= RefreshSupportPrice;
+        AttachedToVisualTree += (_, _) => { AppLanguage.Changed -= RefreshSupportPrice; AppLanguage.Changed += RefreshSupportPrice; };
+        void RefreshSupportPrice() => Dispatcher.UIThread.Post(Render);
+        Render();
+        return AboutSection("Apoiar o OrbisExtract", description, share, buy, retry, notice, mention, message);
+    }
+#endif
 
     private static Border AboutSection(string title, params Control[] children)
     {
@@ -818,6 +898,55 @@ public sealed class MainView : UserControl
             card.MaxHeight = Math.Max(0, e.NewSize.Height - 32);
         };
         return overlay;
+    }
+
+    private Border CreateStandaloneUpdateOverlay(out Button cancel)
+    {
+        var title = UiTheme.Text("Extrair somente o update?", 20, UiTheme.TextPrimary, FontWeight.SemiBold);
+        title.TextWrapping = TextWrapping.Wrap;
+        var message = UiTheme.Text("Só os arquivos do update serão extraídos. Isso não instala a atualização nem gera o jogo completo.", 14, UiTheme.TextSecondary);
+        message.TextWrapping = TextWrapping.Wrap;
+        var confirm = UiTheme.ActionButton("Extrair só o update", primary: true);
+        cancel = UiTheme.OutlinedButton("Cancelar");
+        confirm.Click += (_, _) => _standaloneUpdateDecision?.TrySetResult(true);
+        cancel.Click += (_, _) => _standaloneUpdateDecision?.TrySetResult(false);
+        var card = UiTheme.Card(new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = new StackPanel { Spacing = 14, Children = { title, message, confirm, cancel } }
+        });
+        card.MaxWidth = 440;
+        card.Margin = new Thickness(16);
+        card.VerticalAlignment = VerticalAlignment.Center;
+        var overlay = new Border
+        {
+            IsVisible = false,
+            Background = new SolidColorBrush(Color.Parse("#CC000000")),
+            Child = card
+        };
+        overlay.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Escape) return;
+            e.Handled = true;
+            _standaloneUpdateDecision?.TrySetResult(false);
+        };
+        return overlay;
+    }
+
+    private async Task<bool> ConfirmStandaloneUpdateAsync()
+    {
+        var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _standaloneUpdateDecision = decision;
+        _mainPage.IsEnabled = false;
+        _standaloneUpdateOverlay.IsVisible = true;
+        _standaloneUpdateCancel.Focus();
+        try { return await decision.Task; }
+        finally
+        {
+            _standaloneUpdateOverlay.IsVisible = false;
+            _mainPage.IsEnabled = true;
+            _standaloneUpdateDecision = null;
+        }
     }
 
     private async Task CheckForUpdatesAsync(bool manual)
@@ -1121,6 +1250,8 @@ public sealed class MainView : UserControl
         if (files.Count == 0) return;
 
         _packages = files.DistinctBy(file => file.Path).ToArray();
+        _resumeExisting.IsChecked = false;
+        _resumeExisting.IsVisible = _packages.Count == 1;
         var names = _packages.Select(file => file.Name).ToArray();
         _previewRequest?.Cancel();
         if (names.Length == 1) SetLiteral(_fileName, names[0]);
@@ -1286,6 +1417,8 @@ public sealed class MainView : UserControl
         _artworkStatus.IsVisible = false;
         _previewPicker.IsEnabled = false;
         var localPath = OperatingSystem.IsAndroid() ? null : selectedFolder.TryGetLocalPath();
+        bool resumeExisting = packages.Count == 1 && _resumeExisting.IsChecked == true;
+        _resumeExisting.IsEnabled = false;
         _choosePackage.IsEnabled = _chooseDestination.IsEnabled = _extract.IsEnabled = false;
         _run = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         var pauseGate = _pauseGate = new ExtractionPauseGate();
@@ -1297,6 +1430,7 @@ public sealed class MainView : UserControl
         var batchName = packages.Count == 1 ? packages[0].Name : $"{packages.Count} PKGs";
         var historyResult = "Falha na extração";
         long historyFiles = 0, historyBytes = 0;
+        bool declinedStandaloneUpdate = false;
 
         ShowBanner(null);
         _cancel.IsVisible = _pause.IsVisible = _elapsed.IsVisible = true;
@@ -1309,9 +1443,6 @@ public sealed class MainView : UserControl
         _percent.Text = "";
         _elapsed.Text = "00:00";
         _clock.Restart();
-
-        Log($"Iniciando extração. Pacote: {batchName}");
-        Log($"Destino: {selectedFolder.Name}");
 
         var progressSlots = Enumerable.Range(0, packages.Count).Select(_ => new PackageProgress()).ToArray();
         int progressTotal = 0;
@@ -1330,23 +1461,36 @@ public sealed class MainView : UserControl
             _progress.IsIndeterminate = false;
             _progress.Value = fraction * 100;
             _percent.Text = $"{fraction:P0}";
-            if (!_extractionPaused) SetLocalized(_stateTitle, () => AppLanguage.Text("Extraindo"));
+            string stage = snapshots.Any(snapshot => snapshot.Verifying) ? "Verificando" : "Extraindo";
+            if (!_extractionPaused) SetLocalized(_stateTitle, () => AppLanguage.Text(stage));
             SetLocalized(_counter, Detail);
             var second = (long)elapsed.TotalSeconds;
             if (lastNotificationSecond == second) return;
             lastNotificationSecond = second;
             AppNotificationHelper.UpdateElapsed(elapsed);
-            AppNotificationHelper.UpdateProgress((long)(fraction * 1000), 1000, "Extraindo", Detail());
+            AppNotificationHelper.UpdateProgress((long)(fraction * 1000), 1000, stage, Detail());
         };
 
         try
         {
-            AppNotificationHelper.StartExtraction(batchName, selectedFolder.Name, 0, 0);
-            timer.Start();
             bool limitedIo = UsesConstrainedStorage(localPath);
             long estimatedWorkerBytes = 48 * 1024 * 1024;
             int WorkerLimit() => GetWorkerLimit(limitedIo, estimatedWorkerBytes);
-            var (plan, unreadable) = await PlanBatchAsync(packages, pauseGate, WorkerLimit(), token);
+            var (readable, unreadable) = await ReadBatchPackagesAsync(packages, pauseGate, WorkerLimit(), token);
+            token.ThrowIfCancellationRequested();
+            bool standaloneUpdate = packages.Count == 1 && readable is [{ Metadata.Kind: PackageKind.Update }];
+            if (standaloneUpdate && !await ConfirmStandaloneUpdateAsync())
+            {
+                declinedStandaloneUpdate = true;
+                SetProgressIdle();
+                SetLocalized(_stateTitle, () => AppLanguage.Text("Pronto para extrair"));
+                SetLiteral(_counter, "");
+                return;
+            }
+            token.ThrowIfCancellationRequested();
+            Log($"Iniciando extração. Pacote: {batchName}");
+            Log($"Destino: {selectedFolder.Name}");
+            var plan = BatchPlanner.Create(readable, allowStandaloneUpdate: standaloneUpdate);
             var issues = unreadable.Concat(plan.Issues).ToArray();
             foreach (var issue in issues)
                 Log($"{issue.Package}: {AppLanguage.Message(issue.Reason)}");
@@ -1355,6 +1499,10 @@ public sealed class MainView : UserControl
 
             estimatedWorkerBytes = plan.Groups.Max(group =>
                 group.Packages.Max(package => package.Metadata.EstimatedWorkingSetBytes));
+            if (standaloneUpdate) Log(AppLanguage.Text("Extraindo somente os arquivos do update."));
+            _clock.Restart();
+            AppNotificationHelper.StartExtraction(batchName, selectedFolder.Name, 0, 0);
+            timer.Start();
             progressTotal = plan.Groups.Sum(group => group.Packages.Count);
             var hardware = GetHardwareBudget();
             int workers = Math.Min(ParallelExtraction.WorkerLimit(hardware.Processors, hardware.Bytes, limitedIo,
@@ -1363,6 +1511,11 @@ public sealed class MainView : UserControl
             Log($"CPU: {hardware.Processors}; {AppLanguage.Text("RAM para o lote")}: {FormatSize((ulong)hardware.Bytes)}; " +
                 $"{AppLanguage.Text("estimativa por extração")}: {FormatSize((ulong)estimatedWorkerBytes)}.");
             bool directOutput = packages.Count == 1;
+            // Spend the CPU budget inside one local package, or across groups, not both.
+            int fileWorkers = plan.Groups.Count == 1 && !limitedIo && !hardware.Pressure
+                ? Math.Clamp(Math.Min(hardware.Processors / 2, (int)Math.Min(4,
+                    Math.Max(0, hardware.Bytes - estimatedWorkerBytes) / (16 * 1024 * 1024))), 1, 4)
+                : 1;
             var results = await ParallelExtraction.RunAsync(plan.Groups, WorkerLimit, async (group, stop) =>
             {
                 await pauseGate.WaitAsync(stop);
@@ -1380,7 +1533,7 @@ public sealed class MainView : UserControl
                             ?? CreateDirectDestination(selectedFolder, localPath);
                         Log($"{group.OutputName} · {(member == group.Packages[0] ? AppLanguage.Text("Extraindo PKG") : AppLanguage.Text("Aplicando update"))}: {member.Name}");
                         var result = await ExtractPackageAsync(packages[member.Index], member.Metadata,
-                            destination, extractor, slot, pauseGate, stop);
+                            destination, extractor, slot, pauseGate, fileWorkers, resumeExisting, stop);
                         files += result.FilesExtracted;
                         bytes += result.BytesExtracted;
                         if (result.PerformanceSummary is not null) Log($"{member.Name} · {result.PerformanceSummary}");
@@ -1463,17 +1616,22 @@ public sealed class MainView : UserControl
             _extractionPaused = false;
             _run.Dispose();
             _run = null;
-            Log("Processo de extração finalizado.");
+            _elapsed.IsVisible = !declinedStandaloneUpdate;
+            if (!declinedStandaloneUpdate)
+            {
+                Log("Processo de extração finalizado.");
+                ExtractionHistory.Add(new ExtractionHistoryEntry(
+                    historyStartedAt, batchName, selectedFolder.Name, historyResult,
+                    historyFiles, historyBytes, (long)_clock.Elapsed.TotalSeconds, SnapshotSessionEvents()));
+            }
             _recordingHistory = false;
-            ExtractionHistory.Add(new ExtractionHistoryEntry(
-                historyStartedAt, batchName, selectedFolder.Name, historyResult,
-                historyFiles, historyBytes, (long)_clock.Elapsed.TotalSeconds, SnapshotSessionEvents()));
             _choosePackage.IsEnabled = _chooseDestination.IsEnabled = _extract.IsEnabled = true;
+            _resumeExisting.IsEnabled = true;
             _previewPicker.IsEnabled = true;
         }
     }
 
-    private static async Task<(BatchPlan Plan, BatchIssue[] Unreadable)> PlanBatchAsync(
+    private static async Task<(BatchPackage[] Readable, BatchIssue[] Unreadable)> ReadBatchPackagesAsync(
         IReadOnlyList<IStorageFile> packages, ExtractionPauseGate gate, int workers, CancellationToken token)
     {
         var inputs = new BatchPackage?[packages.Count];
@@ -1494,12 +1652,13 @@ public sealed class MainView : UserControl
                 errors[index] = new BatchIssue(file.Name, ex.Message);
             }
         });
-        return (BatchPlanner.Create(inputs.OfType<BatchPackage>().ToArray()), errors.OfType<BatchIssue>().ToArray());
+        return (inputs.OfType<BatchPackage>().ToArray(), errors.OfType<BatchIssue>().ToArray());
     }
 
     private async Task<ExtractionResult> ExtractPackageAsync(
         IStorageFile package, PackageMetadata expected, IExtractionDestination destination, IPkgExtractor extractor,
-        IProgress<ExtractionProgress> progress, ExtractionPauseGate gate, CancellationToken token)
+        IProgress<ExtractionProgress> progress, ExtractionPauseGate gate, int fileWorkers,
+        bool resumeExisting, CancellationToken token)
     {
         await using var original = await package.OpenReadAsync();
         async Task<ExtractionResult> ExtractStreamAsync(Stream input)
@@ -1508,7 +1667,8 @@ public sealed class MainView : UserControl
             if (current != expected)
                 throw new PkgExtractionException($"Os metadados mudaram antes da extração: {package.Name}");
             return await extractor.ExtractAsync(new ExtractionRequest(input, string.Empty,
-                Destination: destination, PauseGate: gate), progress, token);
+                Destination: destination, PauseGate: gate, MaxFileWorkers: fileWorkers,
+                ResumeExistingFiles: resumeExisting), progress, token);
         }
 
         if (original.CanSeek)
@@ -1590,7 +1750,7 @@ public sealed class MainView : UserControl
         return (processors, Math.Max(0, memory.TotalAvailableMemoryBytes / 3), pressure);
     }
 
-    private sealed record ProgressSnapshot(bool Active, bool Completed, double Fraction);
+    private sealed record ProgressSnapshot(bool Active, bool Completed, double Fraction, bool Verifying = false);
 
     private sealed class PackageProgress : IProgress<ExtractionProgress>
     {
@@ -1605,7 +1765,10 @@ public sealed class MainView : UserControl
             var fraction = value.BytesTotal is > 0 ? (double)value.BytesCompleted / value.BytesTotal.Value
                 : value.FilesTotal is > 0 ? (double)value.FilesCompleted / value.FilesTotal.Value : Snapshot.Fraction;
             fraction = Math.Clamp(fraction, 0, 1);
-            if (Snapshot.Fraction != fraction) Volatile.Write(ref _snapshot, new(true, false, fraction));
+            bool verifying = value.State == "Verificando";
+            var previous = Snapshot;
+            if (previous.Fraction != fraction || previous.Verifying != verifying)
+                Volatile.Write(ref _snapshot, new(true, false, fraction, verifying));
         }
     }
 
@@ -1698,7 +1861,7 @@ public sealed class MainView : UserControl
     }
 #endif
 
-    private sealed class StorageFolderExtractionDestination : IExtractionDestination
+    private sealed class StorageFolderExtractionDestination : IResumableExtractionDestination
     {
         private readonly IStorageFolder _root;
         private readonly Action<string> _log;
@@ -1714,6 +1877,38 @@ public sealed class MainView : UserControl
             _log = log ?? (_ => { });
             _privateWorkspace = privateWorkspace;
             _overwrite = overwrite;
+        }
+
+        public async Task<Stream?> OpenExistingFileAsync(string relativePath, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var segments = SafeExtractionPath.GetSegments(relativePath);
+            var folder = _root;
+            var prefix = "";
+            foreach (var segment in segments[..^1])
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                prefix = prefix.Length == 0 ? segment : prefix + "/" + segment;
+                if (_folders.TryGetValue(prefix, out var cached))
+                {
+                    folder = cached;
+                    continue;
+                }
+                var child = await folder.GetFolderAsync(segment);
+                if (child is null) return null;
+                if (!string.Equals(child.Name, segment, StringComparison.Ordinal))
+                {
+                    child.Dispose();
+                    throw new PkgExtractionException($"O provedor alterou o nome da pasta '{segment}'.");
+                }
+                _folders[prefix] = folder = child;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            using var file = await folder.GetFileAsync(segments[^1]);
+            if (file is null) return null;
+            if (!string.Equals(file.Name, segments[^1], StringComparison.Ordinal))
+                throw new PkgExtractionException($"O provedor alterou o nome de '{relativePath}'.");
+            return await file.OpenReadAsync();
         }
 
         public async Task<Stream> CreateTemporaryFileAsync(string relativePath, CancellationToken cancellationToken = default)
