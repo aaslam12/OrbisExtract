@@ -17,7 +17,9 @@ Redact personal paths and credentials. Do not attach PKGs, extracted game files 
 3. Update English and Brazilian Portuguese strings or public documentation when changing user-facing behavior. Include screenshots for visual changes where useful.
 4. In the pull request, list the platforms and checks you ran and describe any validation still needed.
 
-Run `dotnet test OrbisExtract.sln -c Release` for desktop and core changes. Run `python3 scripts/check-site.py` for site changes. See the [build instructions](README.md#building) for tooling and platform requirements.
+Run `dotnet test OrbisExtract.sln -c Release` for desktop and core changes. See the [build instructions](README.md#building) for tooling and platform requirements.
+
+Website changes are reserved exclusively for the project owner and are not accepted as external contributions.
 
 ## Português (Brasil)
 
@@ -34,4 +36,6 @@ Oculte caminhos pessoais e credenciais. Não anexe PKGs, arquivos de jogos extra
 3. Atualize os textos ou a documentação pública em inglês e PT-BR quando mudar algo visível ao usuário. Inclua capturas para mudanças visuais quando forem úteis.
 4. No pull request, informe as plataformas e os testes executados, além do que ainda precisa ser validado.
 
-Execute `dotnet test OrbisExtract.sln -c Release` para alterações no desktop ou no núcleo. Para o site, execute `python3 scripts/check-site.py`. Consulte as [instruções de compilação](README.md#compilar) para os requisitos de cada plataforma.
+Execute `dotnet test OrbisExtract.sln -c Release` para alterações no desktop ou no núcleo. Consulte as [instruções de compilação](README.md#compilar) para os requisitos de cada plataforma.
+
+Alterações no site são exclusivas do proprietário do projeto e não são aceitas como contribuições externas.
