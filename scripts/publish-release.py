@@ -71,7 +71,8 @@ cert = subprocess.check_output([str(apksigner), 'verify', '--verbose', '--print-
 info = subprocess.check_output([str(aapt), 'dump', 'badging', str(apk)], text=True)
 assert f"versionName='{version}'" in info and "name='com.flugel.orbisextract'" in info
 code = int(re.search(r"versionCode='(\d+)'", info).group(1))
-assert code == 1050000 + run['run_number'], (code, run['run_number'])
+base_code = int(re.search(r'<ApplicationVersion>(\d+)</ApplicationVersion>', project_text).group(1))
+assert code == base_code + run['run_number'], (code, run['run_number'])
 with zipfile.ZipFile(apk) as z:
     assert z.testzip() is None
 copy_names = [(apk, f'OrbisExtract-{version}-signed.apk'),
@@ -80,9 +81,14 @@ copy_names = [(apk, f'OrbisExtract-{version}-signed.apk'),
 for source, name in copy_names:
     shutil.copy2(source, out / name)
 (out / f'OrbisExtract-{version}-x86_64.AppImage').chmod(0o755)
-with zipfile.ZipFile(out / f'OrbisExtract-{version}-windows-x64-portable.zip', 'w', zipfile.ZIP_DEFLATED) as z:
-    for p in sorted(portable.rglob('*')):
-        if p.is_file(): z.write(p, p.relative_to(portable))
+portable_artifact = next(a for a in selected if a['name'] == 'orbisextract-windows-exe')
+portable_zip = out / f'OrbisExtract-{version}-windows-x64-portable.zip'
+with portable_zip.open('wb') as archive:
+    subprocess.run(['gh', 'api', f'repos/{repo}/actions/artifacts/{portable_artifact["id"]}/zip'],
+                   stdout=archive, check=True)
+assert 'sha256:' + hashlib.sha256(portable_zip.read_bytes()).hexdigest() == portable_artifact['digest']
+with zipfile.ZipFile(portable_zip) as z:
+    assert 'OrbisExtract.App.Desktop.exe' in z.namelist() and z.testzip() is None
 (out / 'android-signing-certificate.txt').write_text(cert)
 (out / 'android-package-info.txt').write_text(info)
 provenance = {'version': version, 'versionCode': code, 'source_commit': source_sha,
@@ -92,7 +98,13 @@ provenance = {'version': version, 'versionCode': code, 'source_commit': source_s
 checksums = '\n'.join(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name
                        for p in sorted(out.iterdir())) + '\n'
 (out / 'SHA256SUMS.txt').write_text(checksums)
-notes = notes_path.read_text() + f'\n\nBuild: [{run_id}]({run["html_url"]}) · Commit: `{source_sha}`\n'
+notes = notes_path.read_text(encoding='utf-8')
+for note_line in notes.splitlines():
+    report = re.search(r'virustotal\.com/gui/file/([a-f0-9]{64})', note_line)
+    if report:
+        asset_name = re.search(r'\[\x60([^\x60]+)\x60\]', note_line).group(1)
+        assert hashlib.sha256((out / asset_name).read_bytes()).hexdigest() == report.group(1), asset_name
+notes += f'\n\nBuild: [{run_id}]({run["html_url"]}) · Commit: `{source_sha}`\n'
 final_notes = root / 'release-notes.md'
 final_notes.write_text(notes)
 existing_text = gh('release', 'view', version, '--repo', repo, '--json', 'isDraft,body', optional=True)
