@@ -1606,7 +1606,7 @@ public sealed class MainView : UserControl
         if (original.CanSeek)
         {
             if (!OperatingSystem.IsAndroid()) return await ExtractStreamAsync(original);
-            await using var buffered = new BufferedStream(original, 256 * 1024);
+            using var buffered = new WindowedReadStream(original, token);
             return await ExtractStreamAsync(buffered);
         }
 
